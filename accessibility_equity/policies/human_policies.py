@@ -9,7 +9,7 @@ import numpy as np
 import networkx as nx
 from typing import Dict, Any, Optional, Set, Tuple, List
 
-# python
+
 def apply_wrong_vehicle_boarding(
     available_vehicles: Dict[int, str],
     best_vehicle_action: int,
@@ -185,305 +185,6 @@ class HumanPolicy(ABC):
         pass
 
 
-class RandomHumanPolicy(HumanPolicy):
-    """
-    Completely random policy with configurable passing probabilities by step type.
-    
-    The agent passes with a certain probability depending on the current step type,
-    and otherwise takes a random action from the available options.
-    """
-    
-    def __init__(
-        self,
-        agent_id: str,
-        pass_prob_routing: float = 1.0,
-        pass_prob_unboarding: float = 0.8,
-        pass_prob_boarding: float = 0.7,
-        pass_prob_departing: float = 0.5,
-        seed: Optional[int] = None
-    ):
-        """
-        Initialize random human policy.
-        
-        Args:
-            agent_id: The ID of the agent this policy controls
-            pass_prob_routing: Probability of passing in routing step (default: 1.0, humans can't act)
-            pass_prob_unboarding: Probability of passing in unboarding step (default: 0.8)
-            pass_prob_boarding: Probability of passing in boarding step (default: 0.7)
-            pass_prob_departing: Probability of passing in departing step (default: 0.5)
-            seed: Random seed for reproducibility
-        """
-        super().__init__(agent_id, seed)
-        self.pass_probs = {
-            'routing': pass_prob_routing,
-            'unboarding': pass_prob_unboarding,
-            'boarding': pass_prob_boarding,
-            'departing': pass_prob_departing
-        }
-    
-    def get_action(self, observation: Dict[str, Any], action_space_size: int):
-        """
-        Get random action with step-type-specific passing probability.
-        
-        Args:
-            observation: Current observation for the agent (must contain 'step_type')
-            action_space_size: Size of the action space
-            
-        Returns:
-            Tuple of (action_index, justification_string)
-        """
-        step_type = observation.get('step_type', 'departing')
-        pass_prob = self.pass_probs.get(step_type, 0.5)
-        
-        # Decide whether to pass
-        if self.rng.random() < pass_prob:
-            return 0, "Passing (random choice)"
-        
-        # Otherwise, take random action from non-pass options
-        if action_space_size <= 1:
-            return 0, "Passing (only option)"
-        
-        action = self.rng.randint(1, action_space_size)
-        
-        # Get action description from action_mapping if available
-        action_mapping = observation.get('action_mapping', {})
-        desc = action_mapping.get('description', {}).get(action, 'unknown')
-        detail = action_mapping.get('details', {}).get(action, '')
-        
-        if desc == 'unboard':
-            justification = "Unboarding (random choice)"
-        elif desc == 'board_vehicle':
-            justification = f"Boarding {detail} (random choice)"
-        elif desc == 'depart_edge':
-            justification = f"Walking to edge {detail} (random choice)"
-        else:
-            justification = f"Action {action} (random choice)"
-            
-        return action, justification
-    
-    def reset(self):
-        """Reset policy state (no state to reset for random policy)."""
-        pass
-
-
-class TargetDestinationHumanPolicy(HumanPolicy):
-    """
-    Policy where human has a target destination and boards vehicles heading that direction.
-    
-    The human:
-    - Has a target destination (node) that changes with some probability rate per real time
-    - At boarding steps, boards the vehicle whose destination is closest in Euclidean distance
-      to the human's target destination
-    - At departing steps, walks toward the target if no suitable vehicle is available
-    """
-    
-    def __init__(
-        self,
-        agent_id: str,
-        network,
-        target_change_rate: float = 0.1,
-        seed: Optional[int] = None
-    ):
-        """
-        Initialize target destination human policy.
-        
-        Args:
-            agent_id: The ID of the agent this policy controls
-            network: NetworkX graph with node coordinates (x, y attributes)
-            target_change_rate: Probability rate per second of changing target destination
-            seed: Random seed for reproducibility
-        """
-        super().__init__(agent_id, seed)
-        self.network = network
-        self.target_change_rate = target_change_rate
-        self.target = None
-        self.last_real_time = 0.0
-        self.nodes = list(network.nodes())
-        
-        # Pre-compute node coordinates for distance calculations
-        self.node_coords = {}
-        for node in self.nodes:
-            self.node_coords[node] = (
-                network.nodes[node].get('x', 0.0),
-                network.nodes[node].get('y', 0.0)
-            )
-
-        # Set initial target destination
-        self._update_target(0.0)
-
-    
-    def _euclidean_distance(self, node1, node2) -> float:
-        """Compute Euclidean distance between two nodes."""
-        x1, y1 = self.node_coords.get(node1, (0, 0))
-        x2, y2 = self.node_coords.get(node2, (0, 0))
-        return np.sqrt((x2 - x1)**2 + (y2 - y1)**2)
-    
-    def _update_target(self, real_time: float):
-        """Update target destination based on time elapsed and change rate."""
-        if self.target is None:
-            # Initialize target
-            self.target = self.rng.choice(self.nodes)
-            self.last_real_time = real_time
-            return
-        
-        # Check if target should change based on time elapsed
-        time_elapsed = real_time - self.last_real_time
-        change_prob =1.0 - np.exp(-self.target_change_rate * time_elapsed)
-        #
-
-        if (self.rng.random() < change_prob):
-
-            # Change to new random target
-            self.target = self.rng.choice(self.nodes)
-            self.last_real_time = real_time
-
-    def _get_my_position(self, observation: Dict[str, Any]):
-        """Read the controlled agent's position across observation modes."""
-        my_position = observation.get('my_position')
-        if my_position is None:
-            my_position = observation.get('agent_positions', {}).get(self.agent_id)
-        return my_position
-    
-    def get_action(self, observation: Dict[str, Any], action_space_size: int):
-        """
-        Get action based on target destination.
-        
-        For boarding: choose vehicle whose destination is closest to target
-        For departing: choose edge leading toward target
-        Otherwise: pass
-        
-        Args:
-            observation: Current observation containing step_type, real_time, action_mapping
-            action_space_size: Size of the action space
-            
-        Returns:
-            Tuple of (action_index, justification_string)
-        """
-        step_type = observation.get('step_type', 'departing')
-        real_time = observation.get('real_time', 0.0)
-        action_mapping = observation.get('action_mapping', {})
-        
-        # Update target destination
-        self._update_target(real_time)
-
-        if step_type == 'unboarding':
-            return self._get_unboarding_action(observation, action_mapping, action_space_size)
-        elif step_type == 'boarding':
-            return self._get_boarding_action(observation, action_mapping, action_space_size)
-        elif step_type == 'departing':
-            return self._get_departing_action(observation, action_mapping, action_space_size)
-        else:
-            # Routing or on edge - pass
-            if step_type == 'routing':
-                return 0, "Passing (no action in routing step)"
-            else:
-                return 0, "Passing"
-
-    def _get_unboarding_action(self, observation: Dict, action_mapping: Dict, action_space_size: int):
-
-        if action_space_size <= 1:
-            return 0, "Passing (no unboard option)"
-
-        pos = self._get_my_position(observation)
-        if isinstance(pos, tuple):
-            return 0, "Passing (on edge)"
-
-        current_node = pos if pos is not None else None
-        if current_node is None:
-            return 0, "Passing (position unknown)"
-
-        # check if human is aboard any vehicle
-        human_aboard = observation.get('human_aboard', {})
-        if not human_aboard.get(self.agent_id):
-            return 0, "Passing (not aboard)"
-
-        #unboard if at target
-        #print('TargetDestinationHumanPolicy unboarding check: agent_id=', self.agent_id, ' current_node=', current_node,', target=', self.target,)
-        if self.target is not None and current_node == self.target:
-            return 1, f"Unboarding (arrived at target {self.target})"
-
-        return 0, f"Staying aboard (not at target {self.target})"
-
-    def _get_boarding_action(self, observation: Dict, action_mapping: Dict, action_space_size: int):
-        """Choose vehicle whose destination is closest to target."""
-        if action_space_size <= 1 or self.target is None:
-            return 0, "Passing (no target or no vehicles available)"
-
-        my_pos = self._get_my_position(observation)
-        if not isinstance(my_pos, tuple) and self.target is not None and my_pos == self.target:
-            return 0, f"Passing (already at target {self.target})"
-        
-        # Get vehicle destinations from observation
-        vehicle_destinations = observation.get('vehicle_destinations', {})
-        details = action_mapping.get('details', {})
-        
-        best_action = 0
-        best_distance = float('inf')
-        best_vehicle = None
-        
-        for action_idx in range(1, action_space_size):
-            vehicle_id = details.get(action_idx)
-            if vehicle_id:
-                vehicle_dest = vehicle_destinations.get(vehicle_id)
-                if vehicle_dest is not None:
-                    distance = self._euclidean_distance(vehicle_dest, self.target)
-                    if distance < best_distance:
-                        best_distance = distance
-                        best_action = action_idx
-                        best_vehicle = vehicle_id
-        
-        if best_action > 0:
-            return best_action, f"Boarding {best_vehicle} (heading toward target {self.target}, distance {best_distance:.1f})"
-        else:
-            return 0, f"Passing (no vehicles heading toward target {self.target})"
-
-    def _get_departing_action(self, observation: Dict, action_mapping: Dict, action_space_size: int):
-        """Choose edge leading toward target destination."""
-        if action_space_size <= 1 or self.target is None:
-            return 0, "Passing (no target or no edges available)"
-        
-        my_position = self._get_my_position(observation)
-        if isinstance(my_position, tuple):
-            return 0, "Passing (already on edge)"
-
-        if my_position is None:
-            return 0, "Passing (position unknown)"
-        
-        # Get current node
-        current_node = my_position
-        #print('TargetDestinationHumanPolicy unboarding check: agent_id=', self.agent_id, ' current_node=', current_node,', target=', self.target,'my_position=',my_position)
-
-        if current_node == self.target:
-            return 0, f"Passing (already at target {self.target})"
-        
-        # Find edge that leads toward target
-        details = action_mapping.get('details', {})
-        best_action = 0
-        best_distance = float('inf')
-        best_edge = None
-        
-        for action_idx in range(1, action_space_size):
-            edge = details.get(action_idx)
-            if edge and isinstance(edge, tuple):
-                # Edge is (source, target)
-                target_node = edge[1]
-                distance = self._euclidean_distance(target_node, self.target)
-                if distance < best_distance:
-                    best_distance = distance
-                    best_action = action_idx
-                    best_edge = edge
-        
-        if best_action > 0:
-            return best_action, f"Walking toward target {self.target} via edge {best_edge}"
-        else:
-            return 0, f"Passing (no edge toward target {self.target})"
-
-    def reset(self):
-        """Reset policy state (target destination and time)."""
-        self.target = None
-        self.last_real_time = 0.0
-
-
 class HeuristicRoutingHumanPolicy(HumanPolicy):
     """
     Heuristic policy where human uses vehicles to get closer to target nodes.
@@ -526,7 +227,6 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
         self.wrong_vehicle_prob = wrong_vehicle_prob
         self.wrong_station_prob = wrong_station_prob
         self.suboptimal_walk_prob = suboptimal_walk_prob
-        self.nodes = list(network.nodes())
         
         # Track previous node for intelligent unboarding
         self.previous_node = None
@@ -549,7 +249,7 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
         Converts numpy types to Python types.
         
         Args:
-            node: Node ID (may be numpy type or Python type)
+            node: Node ID (maybe numpy type or Python type)
             
         Returns:
             Normalized node ID
@@ -603,7 +303,7 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
     
     def _compute_walking_time_to_target(self, node, walking_speed: float) -> float:
         """
-        Compute shortest walking time from node to any target node.
+        Compute the shortest walking time from node to any target node.
         
         Uses actual road network with walking speed (not vehicle speeds).
         
@@ -629,7 +329,7 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
             # Normalize target ID
             target = self._normalize_node_id(target)
             
-            # Compute shortest path based on edge lengths (not vehicle travel times)
+            # Compute the shortest path based on edge lengths (not vehicle travel times)
             try:
                 path = nx.shortest_path(self.network, node, target, weight='length')
                 
@@ -645,7 +345,7 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
                     try:
                         u = path[i]
                         v = path[i + 1]
-                    except (IndexError, KeyError, TypeError) as e:
+                    except (IndexError, KeyError, TypeError):
                         # Skip if we can't access path elements
                         break
                     
@@ -667,7 +367,7 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
                 min_time = min(min_time, walking_time)
             except nx.NetworkXNoPath:
                 continue
-            except (TypeError, ValueError, KeyError, IndexError) as e:
+            except (TypeError, ValueError, KeyError, IndexError) :
                 # Handle any type conversion or access errors
                 continue
         
@@ -1074,227 +774,9 @@ class HeuristicRoutingHumanPolicy(HumanPolicy):
         """Reset policy state."""
         self.previous_node = None
         self.planned_exit_node = None
+        self.unboarded_vehicle = None
 
-class TraceDestinationHumanPolicy(HumanPolicy):
-    """
-    Policy that follows a predetermined trace of nodes as target destinations.
-
-    The human:
-    - Has a list of nodes as a trace to follow
-    - At each time step, the target destination is the next node in the trace. Once the human reaches the current target node, they update the target to the next node in the trace.
-    - If loop=True, cycles the trajectory; otherwise stays at final node.
-    """
-    def __init__(
-        self,
-        agent_id: str,
-        network,
-        target_trajectory: Optional[List[int]] = None,
-        loop: bool = True,
-        p_wait: float = 0.5,
-        seed: Optional[int] = None
-    ):
-        super().__init__(agent_id, seed)
-        self.network = network
-        self._user_provided_trajectory = list(target_trajectory) if target_trajectory else []
-        self._trajectory_is_auto_generated = target_trajectory is None
-        self.trajectory = list(self._user_provided_trajectory)
-        self.loop = loop
-        self.p_wait = p_wait
-        self.index = 0
-        self.nodes = list(network.nodes())
-
-    def _generate_trajectory(self, start_node: int) -> List[int]:
-        import random
-
-        cur = start_node
-        trace = []
-
-        for _ in range(5):  # 随便定义长度
-            neighbors = list(self.network.neighbors(cur))
-            if not neighbors:
-                break
-            cur = self.rng.choice(neighbors)
-            trace.append(cur)
-
-        return trace
-
-    def _current_target(self) -> Optional[int]:
-        if not self.trajectory:
-            return None
-        if self.index < 0 or self.index >= len(self.trajectory):
-            return None
-        return self.trajectory[self.index]
-
-    def _advance_index(self) -> None:
-        if not self.trajectory:
-            return
-        self.index += 1
-        if self.index >= len(self.trajectory):
-            if self.loop:
-                self.index = 0
-            else:
-                self.index = len(self.trajectory) - 1
-
-    def _shortest_walking_time(self, source: int, target: int, walking_speed: float = 1.0) -> float:
-        """Compute walking time using self.network edge 'length' / walking_speed."""
-        if source == target:
-            return 0.0
-        try:
-            path = nx.shortest_path(self.network, source, target, weight='length')
-        except nx.NetworkXNoPath:
-            return float('inf')
-        time = 0.0
-        for u, v in zip(path[:-1], path[1:]):
-            edge_len = self.network[u][v].get('length', 1.0)
-            time += edge_len / max(walking_speed, 1e-6)
-        return time
-
-    def get_action(self, observation: Dict[str, Any], action_space_size: int) -> Tuple[int, str]:
-
-        #to check if there is a trajectory, if not generate one starting from current position
-        if not self.trajectory:
-            my_pos = observation.get('my_position')
-            if my_pos is None:
-                my_pos = observation.get('agent_positions', {}).get(self.agent_id)
-
-            if my_pos is None or isinstance(my_pos, tuple):
-                return 0, "Passing (no trajectory yet)"
-
-            start_node = my_pos
-
-            self.trajectory = self._generate_trajectory(start_node)
-            self._trajectory_is_auto_generated = True
-            self.index = 0
-
-            if not self.trajectory:
-                return 0, "Passing (failed to generate trajectory)"
-
-        step_type = observation.get('step_type', 'departing')
-        if step_type == 'boarding':
-            return self._get_boarding_action(observation, action_space_size)
-        if step_type == 'departing':
-            return self._get_departing_action(observation, action_space_size)
-        if step_type == 'unboarding':
-            return self._get_unboarding_action(observation, action_space_size)
-        else:
-            if step_type == 'routing':
-                return 0, "Passing (no action in routing step)"
-            else:
-                return 0, "Passing"
-
-
-    def _get_boarding_action(self, observation: Dict[str, Any], action_space_size: int) -> Tuple[int, str]:
-        if action_space_size <= 1:
-            return 0, "Passing (no vehicles)"
-        target = self._current_target()
-        if target is None:
-            return 0, "Passing (no trajectory target)"
-
-        vehicle_destinations = observation.get('vehicle_destinations', {})
-        action_mapping = observation.get('action_mapping', {})
-        details = action_mapping.get('details', {})
-
-        remaining = self.trajectory[self.index:]
-        best_action = 0
-        best_priority = float('inf')
-        best_vehicle = None
-
-        for action_idx in range(1, action_space_size):
-            veh_id = details.get(action_idx)
-            if not veh_id:
-                continue
-            dest = vehicle_destinations.get(veh_id)
-            if dest is None:
-                continue
-            try:
-                pos = remaining.index(dest)
-                if pos < best_priority:
-                    best_priority = pos
-                    best_action = action_idx
-                    best_vehicle = veh_id
-            except ValueError:
-                continue
-
-        if best_action > 0:
-            return best_action, f"Boarding {best_vehicle} (heading toward upcoming target)"
-        return 0, "Passing (no vehicle matching trajectory)"
-
-
-    def _get_departing_action(self, observation: Dict[str, Any], action_space_size: int) -> Tuple[int, str]:
-        if action_space_size <= 1:
-            return 0, "Passing (no edges)"
-        target = self._current_target()
-        if target is None:
-            return 0, "Passing (no trajectory target)"
-
-        my_pos = observation.get('my_position')
-        if my_pos is None:
-            my_pos = observation.get('agent_positions', {}).get(self.agent_id)
-        if isinstance(my_pos, tuple):
-            return 0, "Passing (on edge)"
-        if my_pos is None:
-            return 0, "Passing (unknown position)"
-
-        current_node = my_pos
-        if current_node == target:
-            self._advance_index()
-            return 0, f"Arrived at target {target}, advancing trajectory"
-
-        # Decide whether to wait or walk
-        if self.rng.random() < self.p_wait:
-            return 0, f"Waiting at node {current_node} for vehicles (p_wait={self.p_wait})"
-
-        action_mapping = observation.get('action_mapping', {})
-        details = action_mapping.get('details', {})
-        agent_attrs = observation.get('agent_attributes', {})
-        walking_speed = agent_attrs.get(self.agent_id, {}).get('speed', 1.0)
-
-        best_action = 0
-        best_time = float('inf')
-        best_edge = None
-
-        for action_idx in range(1, action_space_size):
-            edge = details.get(action_idx)
-            if not edge or not isinstance(edge, tuple):
-                continue
-            next_node = edge[1]
-            t = self._shortest_walking_time(next_node, target, walking_speed)
-            if t < best_time:
-                best_time = t
-                best_action = action_idx
-                best_edge = edge
-
-        if best_action > 0:
-            return best_action, f"Walking toward trajectory target {target} via edge {best_edge}"
-        return 0, "Passing (no useful edge)"
-
-    def _get_unboarding_action(self, observation: Dict[str, Any], action_space_size: int) -> Tuple[int, str]:
-        if action_space_size <= 1:
-            return 0, "Passing (no unboard)"
-        my_pos = observation.get('my_position')
-        if my_pos is None:
-            my_pos = observation.get('agent_positions', {}).get(self.agent_id)
-        if isinstance(my_pos, tuple):
-            return 0, "Passing (on edge)"
-        if my_pos is None:
-            return 0, "Passing (unknown position)"
-
-        current_node = my_pos
-        aboard = observation.get('human_aboard', {}).get(self.agent_id)
-        if not aboard:
-            return 0, "Passing (not aboard)"
-
-        target = self._current_target()
-        if target is not None and current_node == target:
-            self._advance_index()
-            return 1, f"Unboarding (arrived at trajectory target {target})"
-
-        return 0, "Staying aboard (not at current trajectory target)"
-
-    def reset(self) -> None:
-        """Reset to start of trajectory."""
-        self.index = 0
-        if self._trajectory_is_auto_generated:
-            self.trajectory = []
-        else:
-            self.trajectory = list(self._user_provided_trajectory)
+    def set_target(self, target_node: int):
+        """Set the destination for a new trip."""
+        self.reset()
+        self.target_nodes = {target_node}

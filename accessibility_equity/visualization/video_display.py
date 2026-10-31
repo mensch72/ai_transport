@@ -19,7 +19,6 @@ from matplotlib.lines import Line2D
 import networkx as nx
 import numpy as np
 
-from accessibility_equity.rewards.equity_reward import compute_population_accessibility
 from accessibility_equity.visualization.scenario_plot import (
     AREA_COLORS,
     CAR_MARKER,

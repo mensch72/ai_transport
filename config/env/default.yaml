@@ -4,7 +4,46 @@ scenario:
   num_vehicles: 1
   seed: 42
   central_count: 1
-  randomize_initial_state: True
+  randomize_initial_state: False #Each time a new episode starts, parts of the scenario’s initial state are randomly generated.
+
+human:
+  policy: heuristic
+  p_wait: 0.5
+
+  travel_demand:
+    mode: fixed_loop
+    traces:
+      human_0:
+        initial_node: 3
+        destinations: [0, 1, 2, 3]
+      human_1:
+        initial_node: 3
+        destinations: [0, 1, 2, 3]
+      human_2:
+        initial_node: 3
+        destinations: [0, 1, 2, 3]
+      human_3:
+        initial_node: 3
+        destinations: [4, 2, 3]
+      human_4:
+        initial_node: 3
+        destinations: [4, 2, 3]
+      human_5:
+        initial_node: 1
+        destinations: [0, 2, 1]
+      human_6:
+        initial_node: 1
+        destinations: [0, 2, 1]
+      human_7:
+        initial_node: 0
+        destinations: [4, 0]
+      human_8:
+        initial_node: 0
+        destinations: [1, 0]
+      human_9:
+        initial_node: 0
+        destinations: [1, 0]
+
 
 mobility:
   human_walking_speed_kmh: 3.0

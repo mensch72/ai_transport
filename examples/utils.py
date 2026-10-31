@@ -15,7 +15,6 @@ if str(PROJECT_ROOT) not in sys.path:
 from accessibility_equity.wrappers.dqn_wrapper import DQNTransportWrapper
 from accessibility_equity.policies import HeuristicRoutingHumanPolicy
 from accessibility_equity.wrappers import REWARD_SCALE, create_dqn_env
-from accessibility_equity.rewards import compute_scenario_utility_bounds
 from accessibility_equity.visualization import save_scenario_figure
 
 from stable_baselines3.common.monitor import Monitor
@@ -46,10 +45,9 @@ def make_env(
         vehicle_speeds=[cfg.env.mobility.vehicle_speed_kmh]
         * cfg.env.scenario.num_vehicles,
         human_policy_class=HeuristicRoutingHumanPolicy,
-        human_policy_kwargs={"p_wait": 0.5},
-        randomize_initial_state=cfg.env.scenario.get(
-            "randomize_initial_state", False
-        ),
+        human_config=OmegaConf.to_container(cfg.env.human,resolve=True,),
+        human_policy_kwargs={ "p_wait": cfg.env.human.p_wait,},
+        randomize_initial_state=cfg.env.scenario.get("randomize_initial_state", False),
         network_kwargs=OmegaConf.to_container(cfg.env.network, resolve=True),
         poi_kwargs=OmegaConf.to_container(cfg.env.poi, resolve=True),
         reward_config=cfg.env.reward,
@@ -158,29 +156,11 @@ def save_training_scenario_diagnostics(env, output_dir):
     scenario_image_path = output_dir / "scenario.png"
     try:
         scenario = env.scenario
-        utility_bounds = compute_scenario_utility_bounds(
-            graph=scenario.network,
-            population_size=env.num_humans,
-            reward_config=env.reward_config,
-        )
-        footer_lines = [
-            (
-                "Utility bounds without time: "
-                f"lower={utility_bounds['utility_lower_bound']:.3g} "
-                f"uses X_h={utility_bounds['min_accessibility']:.3f} "
-                f"from node {utility_bounds['min_accessibility_node']}; "
-                f"upper={utility_bounds['utility_upper_bound']:.3g} "
-                f"uses X_h={utility_bounds['max_accessibility']:.3f} "
-                f"from node {utility_bounds['max_accessibility_node']}"
-            )
-        ]
         save_scenario_figure(
             scenario,
             scenario_image_path,
             show_node_labels=True,
             show_edge_length_table=True,
-            footer_lines=footer_lines,
-            utility_bounds=utility_bounds,
         )
         print(f"Scenario image saved to '{scenario_image_path}'")
     finally:

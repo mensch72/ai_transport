@@ -1,11 +1,5 @@
 from types import SimpleNamespace
 
-from accessibility_equity.rewards.equity_reward import (
-    compute_location_based_accessibility,
-    compute_population_utility,
-    compute_state_utility,
-)
-
 
 def test_population_utility_uses_outer_negative_sign():
     individual_values = {

@@ -39,6 +39,7 @@ class TransportGymWrapper(gym.Env):
         num_nodes: int = 6,
         scenario_seed: Optional[int] = None,
         human_speeds: Optional[List[float]] = None,
+        human_config=None,
         vehicle_speeds: Optional[List[float]] = None,
         vehicle_capacities: Optional[List[int]] = None,
         vehicle_fuel_uses: Optional[List[float]] = None,
@@ -136,6 +137,9 @@ class TransportGymWrapper(gym.Env):
         self.vehicle_agents = list(self.env.vehicle_agents)
         self.human_agents = list(self.env.human_agents)
 
+        self.human_config = human_config or {}
+        self.human_traces = self.human_config.get("travel_demand", {}).get("traces", {})
+        self.human_trip_indices = {}
         self.human_policy_class = human_policy_class
         self.human_policy_kwargs = human_policy_kwargs or {}
         self.human_policies: Dict[str, Optional[HumanPolicy]] = {}
@@ -171,15 +175,16 @@ class TransportGymWrapper(gym.Env):
                 self.human_current_goals[agent] = None
         else:
             for i, agent in enumerate(self.human_agents):
-                if self.human_goal_nodes and i < len(self.human_goal_nodes):
+                if agent in self.human_traces:
+                    initial_goal = {
+                        self.human_traces[agent]["destinations"][0]
+                    }
+                elif self.human_goal_nodes and i < len(self.human_goal_nodes):
                     initial_goal = {self.human_goal_nodes[i]}
                 else:
-                    nodes = list(self.env.network.nodes())
-                    if nodes:
-                        rng = np.random.RandomState()
-                        initial_goal = {rng.choice(nodes)}
-                    else:
-                        initial_goal = {0}
+                    raise ValueError(
+                        f"No initial goal configured for {agent}"
+                    )
 
                 self.human_current_goals[agent] = list(initial_goal)[0]
 
@@ -207,33 +212,43 @@ class TransportGymWrapper(gym.Env):
                 self.human_policies[agent] = self.human_policy_class(**policy_kwargs)
 
     def _update_human_goals(self, obs_dict: Dict):
-        """Check if humans reached their goals and update to next goal."""
-        if not self.human_goal_nodes:
+        """Advance each human's fixed destination sequence."""
+        _ = obs_dict
+
+        if not self.human_traces:
             return
 
-        for i, agent in enumerate(self.human_agents):
-            if i >= len(self.human_goal_nodes):
-                continue
-
+        for agent in self.human_agents:
             pos = self.env.agent_positions.get(agent)
             current_goal = self.human_current_goals.get(agent)
-            if pos is not None and not isinstance(pos, tuple) and pos == current_goal:
-                nodes = list(self.env.network.nodes())
-                if nodes:
-                    available_nodes = [n for n in nodes if n != pos]
-                    rng = np.random.RandomState()
-                    if available_nodes:
-                        new_goal = rng.choice(available_nodes)
-                    else:
-                        new_goal = rng.choice(nodes)
 
-                    self.human_current_goals[agent] = new_goal
-                    self.env.human_destinations[agent] = new_goal
+            # Human must be at a node.
+            if pos is None or isinstance(pos, tuple):
+                continue
 
-                    if self.human_policies[agent] is not None:
-                        self.human_policies[agent].reset()
-                        if hasattr(self.human_policies[agent], "target_nodes"):
-                            self.human_policies[agent].target_nodes = {new_goal}
+            # Current destination has not been reached.
+            if pos != current_goal:
+                continue
+
+            # Do not advance while still aboard a vehicle.
+            if self.env.human_aboard.get(agent) is not None:
+                continue
+
+            destinations = self.human_traces[agent]["destinations"]
+
+            next_index = (
+                                 self.human_trip_indices[agent] + 1
+                         ) % len(destinations)
+
+            self.human_trip_indices[agent] = next_index
+            new_goal = destinations[next_index]
+
+            self.human_current_goals[agent] = new_goal
+            self.env.human_destinations[agent] = new_goal
+
+            policy = self.human_policies.get(agent)
+            if policy is not None:
+                policy.set_target(new_goal)
 
     def _get_human_actions(self, obs_dict: Dict) -> Dict[str, int]:
         """Get actions for all human agents using their policies."""
@@ -341,36 +356,76 @@ class TransportGymWrapper(gym.Env):
             return None
         return pos
 
-
     def reset(self, seed: Optional[int] = None, options: Optional[Dict] = None):
-        """Reset the environment."""
-        super().reset(seed=seed)
+        """Reset the environment using fixed human travel traces."""
+        from copy import deepcopy
 
+        super().reset(seed=seed)
         self.step_count = 0
+
         if self.randomize_initial_state:
-            episode_seed = int(self.np_random.integers(0, 2**31 - 1))
+            episode_seed = int(self.np_random.integers(0, 2 ** 31 - 1))
             self.scenario = build_transport_scenario(
-                seed=episode_seed, **self._scenario_build_kwargs
+                seed=episode_seed,
+                **self._scenario_build_kwargs,
             )
             self.human_goal_nodes = list(self.scenario.human_goal_nodes)
-        initial_state = dict(self.scenario.initial_state)
+
+        initial_state = deepcopy(self.scenario.initial_state)
+
         reset_options = {}
         if options:
             option_initial_state = options.get("initial_state")
             if option_initial_state:
-                initial_state.update(option_initial_state)
+                for key, value in option_initial_state.items():
+                    initial_state[key] = deepcopy(value)
             reset_options.update(options)
+
+        self.human_trip_indices = {}
+
+        if self.human_traces:
+            for key in (
+                    "agent_positions",
+                    "human_aboard",
+                    "human_destinations",
+            ):
+                initial_state.setdefault(key, {})
+
+            for agent in self.human_agents:
+                trace = self.human_traces[agent]
+                destinations = trace["destinations"]
+
+                if not destinations:
+                    raise ValueError(
+                        f"Empty destinations for {agent}"
+                    )
+
+                initial_state["agent_positions"][agent] = (
+                    trace["initial_node"]
+                )
+                initial_state["human_aboard"][agent] = None
+                initial_state["human_destinations"][agent] = (
+                    destinations[0]
+                )
+                self.human_trip_indices[agent] = 0
+
         reset_options["initial_state"] = initial_state
 
-        obs_dict, info_dict = self.env.reset(seed=seed, options=reset_options)
-        _ = info_dict
+        obs_dict, info_dict = self.env.reset(
+            seed=seed,
+            options=reset_options,
+        )
 
         self._init_human_policies()
+
         self._current_reward_time = float(self.env.real_time)
         self._next_reward_time = float(self.env.real_time)
 
         obs = self._get_observation(obs_dict)
-        info = {"step_type": self.env.step_type, "real_time": self.env.real_time}
+        info = {
+            "step_type": self.env.step_type,
+            "real_time": self.env.real_time,
+        }
         return obs, info
 
     def step(self, vehicle_actions: np.ndarray, compute_reward: bool = True):
@@ -381,7 +436,6 @@ class TransportGymWrapper(gym.Env):
         self._current_reward_time = float(self.env.real_time)
 
         current_obs_dict = self.env._generate_observations()
-        self._update_human_goals(current_obs_dict)
         human_actions = self._get_human_actions(current_obs_dict)
         if self.env.step_type == "boarding":
             self.last_boarding_debug_records = self._build_boarding_debug_records(human_actions)
@@ -415,6 +469,13 @@ class TransportGymWrapper(gym.Env):
             reward = sum(vehicle_rewards.get(agent, 0.0) for agent in self.vehicle_agents)
         terminated = False
         truncated = self.env.real_time >= self.max_steps
+
+        # Advance goals only after the environment transition
+        # and the reward computation.
+        self._update_human_goals(obs_dict)
+
+        # Refresh observations after destination updates.
+        obs_dict = self.env._generate_observations()
 
         obs = self._get_observation(obs_dict)
         info = {

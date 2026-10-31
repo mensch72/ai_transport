@@ -19,7 +19,7 @@ class EquityReward:
         deduct_average_utility: bool = False,
         vehicle_advantage: bool = True,
         reward_potential: bool = True,
-        distance_scale: float = 0.5,
+        distance_scale: float = 1,
         epsilon: float = 1e-6,
     ):
         """

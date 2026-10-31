@@ -9,10 +9,7 @@ same module structure.
 
 from .human_policies import (
     HumanPolicy,
-    RandomHumanPolicy,
-    TargetDestinationHumanPolicy,
     HeuristicRoutingHumanPolicy,
-    TraceDestinationHumanPolicy,
 )
 from .vehicle_policies import (
     VehiclePolicy,
@@ -22,10 +19,7 @@ from .vehicle_policies import (
 
 __all__ = [
     "HumanPolicy",
-    "RandomHumanPolicy",
-    "TargetDestinationHumanPolicy",
     "HeuristicRoutingHumanPolicy",
-    "TraceDestinationHumanPolicy",
     "VehiclePolicy",
     "RandomVehiclePolicy",
     "ShortestPathVehiclePolicy",
