@@ -14,6 +14,7 @@ def plot_reward_analysis(
     episode_records,
     output_dir,
     title_prefix,
+    filename_prefix="",
 ):
     """Save three reward figures."""
     output_dir = Path(output_dir)
@@ -24,7 +25,7 @@ def plot_reward_analysis(
 
     def save_figure(fig, filename):
         fig.tight_layout()
-        fig.savefig(output_dir / filename, dpi=200)
+        fig.savefig(output_dir / f"{filename_prefix}{filename}", dpi=200)
         plt.close(fig)
 
     # 1. Step reward curve.
@@ -38,7 +39,7 @@ def plot_reward_analysis(
     for records in episode_groups.values():
         ax.plot(
             [record["global_step"] for record in records],
-            [record["scaled_reward"] for record in records],
+            [record["reward"] for record in records],
             color="tab:blue",
             linewidth=0.8,
             marker=".",
@@ -49,19 +50,19 @@ def plot_reward_analysis(
     ax.set(
         title=f"{title_prefix} Step Reward Curve",
         xlabel="Cumulative decision steps",
-        ylabel="Scaled step reward",
+        ylabel="Step reward",
     )
     ax.grid(alpha=0.25)
     save_figure(fig, "step_reward_curve.png")
 
     # 2. Histogram of individual step rewards.
-    rewards = [record["scaled_reward"] for record in step_records]
+    rewards = [record["reward"] for record in step_records]
 
     fig, ax = plt.subplots(figsize=(7, 4))
     ax.hist(rewards, bins=50, edgecolor="white")
     ax.set(
         title=f"{title_prefix} Step Reward Histogram",
-        xlabel="Scaled step reward",
+        xlabel="Step reward",
         ylabel="Number of decision steps",
     )
     save_figure(fig, "step_reward_histogram.png")
@@ -72,7 +73,7 @@ def plot_reward_analysis(
     if episode_records:
         episodes = [record["episode"] for record in episode_records]
         episode_rewards = [
-            record["scaled_reward"] for record in episode_records
+            record["reward"] for record in episode_records
         ]
 
         ax.plot(
@@ -112,7 +113,7 @@ def plot_reward_analysis(
     ax.set(
         title=f"{title_prefix} Episode Reward Curve",
         xlabel="Episode",
-        ylabel="Scaled episode reward",
+        ylabel="Episode reward",
     )
     ax.grid(alpha=0.25)
     save_figure(fig, "episode_reward_curve.png")
@@ -148,13 +149,13 @@ class RewardAnalysisCallback(BaseCallback):
             "global_step": self.num_timesteps,
             "episode": self.episode,
             "step": self.episode_step,
-            "scaled_reward": reward,
+            "reward": reward,
         })
 
         if done:
             self.episode_records.append({
                 "episode": self.episode,
-                "scaled_reward": self.episode_reward,
+                "reward": self.episode_reward,
             })
 
             self.episode += 1

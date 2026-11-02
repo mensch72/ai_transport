@@ -15,7 +15,6 @@ from accessibility_equity.wrappers.ppo_wrapper import (
 )
 from accessibility_equity.wrappers.dqn_wrapper import (
     DQNTransportWrapper,
-    REWARD_SCALE,
     create_dqn_env,
 )
 
@@ -25,6 +24,5 @@ __all__ = [
     "PPOTransportWrapper",
     "create_ppo_env",
     "DQNTransportWrapper",
-    "REWARD_SCALE",
     "create_dqn_env",
 ]

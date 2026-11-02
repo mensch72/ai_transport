@@ -20,7 +20,6 @@ from torch.nn.functional import one_hot
 
 from accessibility_equity.wrappers.gym_wrapper import TransportGymWrapper
 
-REWARD_SCALE = 1.0
 
 
 class DQNTransportWrapper(gym.Env):
@@ -39,8 +38,6 @@ class DQNTransportWrapper(gym.Env):
       still advanced internally
     - dict observation -> flat float vector with compact control-state features
 
-    Note: rewards are multiplied by ``REWARD_SCALE`` for DQN training signal
-    strength. The unscaled reward is reported in ``info["raw_reward"]``.
     """
 
     metadata = TransportGymWrapper.metadata
@@ -127,7 +124,15 @@ class DQNTransportWrapper(gym.Env):
             return mask
 
         if env.step_type == "routing":
-            mask[1:] = True #[True, True, True, True, True, True, True]
+            destination = env.vehicle_destinations.get(self.vehicle_agent)
+
+            if destination is not None and current_node != destination:
+                # before arrival, only allow keeping the current destination
+                mask[:] = False
+                mask[self.node_to_index[destination] + 1] = True
+            else:
+                # allow a new destination when no target is set or the target is reached.
+                mask[:] = True
 
         elif env.step_type == "departing" and self.decision_mode == "routing_departing":
             for _source, target in env.network.out_edges(current_node):
@@ -272,14 +277,30 @@ class DQNTransportWrapper(gym.Env):
     def _at_dqn_decision_point(self) -> bool:
         if not self._vehicle_is_at_node():
             return False
-        step_type = self.base_env.env.step_type
-        if step_type == "routing":
-            return True
-        return step_type == "departing" and self.decision_mode == "routing_departing"
+
+        env = self.base_env.env
+        current_node = env.agent_positions[self.vehicle_agent]
+        destination = env.vehicle_destinations.get(self.vehicle_agent)
+
+        if env.step_type == "routing":
+            return destination is None or current_node == destination
+
+        return (
+                env.step_type == "departing"
+                and self.decision_mode == "routing_departing"
+        )
 
     def _auto_vehicle_action_between_decisions(self) -> int:
+        env = self.base_env.env
+        destination = env.vehicle_destinations.get(self.vehicle_agent)
+
+        hold_destination_action = None
+        if destination is not None:
+            hold_destination_action = self.node_to_index[destination] + 1
+
         return self._make_vehicle_action_for_current_phase(
             routing_action=None,
+            hold_destination_action=hold_destination_action,
             auto_depart=self.decision_mode == "routing",
         )
 
@@ -478,12 +499,9 @@ class DQNTransportWrapper(gym.Env):
             if guard >= 1000:
                 truncated = True
 
-            raw_reward = self._decision_step_reward(decision_obs, decision_time)
-            scaled_reward = float(raw_reward) * REWARD_SCALE
+            reward = self._decision_step_reward(decision_obs, decision_time)
             info = self._add_action_mask_info(info)
-            info["raw_reward"] = float(raw_reward)
-            info["reward_scale"] = REWARD_SCALE
-            info["scaled_reward"] = scaled_reward
+            info["reward"] = float(reward)
             info["dqn_decision_mode"] = self.decision_mode
             info["dqn_node_action"] = int(action)
             info["dqn_underlying_vehicle_action"] = int(underlying_action)
@@ -493,7 +511,7 @@ class DQNTransportWrapper(gym.Env):
             info["dqn_boarding_debug_records"] = boarding_debug_records
             return (
                 self._format_observation(obs),
-                scaled_reward,
+                reward,
                 bool(terminated),
                 bool(truncated),
                 info,
@@ -501,7 +519,7 @@ class DQNTransportWrapper(gym.Env):
 
         routing_action: Optional[int] = int(action)
         target_destination = self._action_to_destination(routing_action)
-        raw_reward = 0.0
+        reward = 0.0
         terminated = False
         truncated = False
         info: Dict[str, Any] = {}
@@ -559,19 +577,16 @@ class DQNTransportWrapper(gym.Env):
         if guard >= 1000:
             truncated = True
 
-        raw_reward = self._decision_step_reward(decision_obs, decision_time)
-        scaled_reward = raw_reward * REWARD_SCALE
+        reward = self._decision_step_reward(decision_obs, decision_time)
         info = dict(info)
-        info["raw_reward"] = raw_reward
-        info["reward_scale"] = REWARD_SCALE
-        info["scaled_reward"] = scaled_reward
+        info["reward"] = reward
         info["dqn_target_destination"] = target_destination
         info["dqn_underlying_steps"] = guard
         info["dqn_auto_advance_guard_hit"] = guard >= 1000
         info["dqn_boarding_debug_records"] = boarding_debug_records
         return (
             self._format_observation(obs),
-            float(scaled_reward),
+            float(reward),
             bool(terminated),
             bool(truncated),
             info,

@@ -23,10 +23,94 @@ from accessibility_equity.visualization import (
     save_video,
     start_video_recording,
 )
-from accessibility_equity.wrappers import REWARD_SCALE
 from accessibility_equity.policies.vehicle_heuristics import TSPVehicleAgent, GoToHumanVehicleAgent
 from accessibility_equity.rewards.efficient_equity_reward import EquityReward
 from reward_analysis import plot_reward_analysis
+
+
+class HumanServiceStats:
+    def __init__(self, env):
+        self.time = float(env.env.real_time)
+        self.aboard = dict(env.env.human_aboard)
+        self.indices = dict(env.human_trip_indices)
+        self.totals = {
+            human: {"boarding_count": 0, "riding_time_hours": 0.0,
+                    "completed_trips_with_ride": 0}
+            for human in sorted(env.human_agents, key=lambda h: int(h.rsplit('_', 1)[1]))
+        }
+        self.trip_had_ride = {human: False for human in self.totals}
+        self.completed_trips = []
+        self.active_trips = {
+            human: self._new_trip(env, human, 1, self.time)
+            for human in self.totals
+        }
+
+    @staticmethod
+    def _new_trip(env, human, number, start_time):
+        return {
+            "human": human, "trip_number": number,
+            "origin_destination": (
+                f"{env.env.agent_positions[human]} -> "
+                f"{env.env.human_destinations[human]}"
+            ),
+            "start_time_hours": start_time, "completion_time_hours": "",
+            "boarding_count": 0, "riding_time_hours": 0.0,
+            "completed": False,
+        }
+
+    def update(self, env):
+        now = float(env.env.real_time)
+        elapsed = max(0.0, now - self.time)
+        for human, totals in self.totals.items():
+            trip = self.active_trips[human]
+            old_vehicle = self.aboard.get(human)
+            vehicle = env.env.human_aboard.get(human)
+            if vehicle is not None and vehicle != old_vehicle:
+                totals["boarding_count"] += 1
+                trip["boarding_count"] += 1
+            # The previous state describes who was riding over this interval.
+            if old_vehicle is not None and elapsed > 0:
+                totals["riding_time_hours"] += elapsed
+                trip["riding_time_hours"] += elapsed
+                self.trip_had_ride[human] = True
+            index = env.human_trip_indices.get(human)
+            if index != self.indices.get(human):
+                # Fixed-loop goals advance only after arrival and unboarding.
+                if self.trip_had_ride[human]:
+                    totals["completed_trips_with_ride"] += 1
+                self.trip_had_ride[human] = False
+                trip["completion_time_hours"] = now
+                trip["completed"] = True
+                self.completed_trips.append(dict(trip))
+                self.active_trips[human] = self._new_trip(
+                    env, human, trip["trip_number"] + 1, now
+                )
+            self.indices[human] = index
+            self.aboard[human] = vehicle
+        self.time = now
+
+    def rows(self, policy, episode):
+        return [
+            {"policy": policy, "episode": episode, "human": human,
+             "boarding_count": totals["boarding_count"],
+             "riding_time_hours": totals["riding_time_hours"],
+             "completed_trips_with_ride": totals["completed_trips_with_ride"],
+             }
+            for human, totals in self.totals.items()
+        ]
+
+    def trip_rows(self, policy, episode):
+        trips = self.completed_trips + [
+            dict(trip) for trip in self.active_trips.values()
+            # Do not add a phantom next trip activated exactly at episode end.
+            if trip["start_time_hours"] < self.time or trip["boarding_count"] > 0
+        ]
+        return [
+            {"policy": policy, "episode": episode, **trip, }
+            for trip in sorted(trips, key=lambda row: (
+                int(row["human"].rsplit("_", 1)[1]), row["trip_number"]
+            ))
+        ]
 
 
 def _project_path(path):
@@ -100,8 +184,7 @@ def build_step_record(env, equity_reward, dqn_step, previous_state):
         "humans": {},
         "vehicles": {},
         "events": [],
-        "raw_reward": None,
-        "scaled_reward": None,
+        "reward": None,
     }
 
     for agent in [*raw_env.human_agents, *raw_env.vehicle_agents]:
@@ -211,8 +294,7 @@ def write_agent_history(log_dir, records):
                             for event in record["events"]
                             if event.get(group[:-1]) == agent
                         ],
-                        "raw_reward": record["raw_reward"],
-                        "scaled_reward": record["scaled_reward"],
+                        "reward": record["reward"],
                     }
                     log_file.write(
                         json.dumps(
@@ -270,6 +352,8 @@ def _run_policy_episode(
     previous_step_record = None
     pending_step_records = []
     current_dqn_step = 0
+    service_stats = HumanServiceStats(env.base_env) if record_video else None
+    previous_callback = env.auto_advance_callback
 
     if record_video:
         if video_path is None:
@@ -289,6 +373,7 @@ def _run_policy_episode(
         def _capture_auto_advance_frame(wrapper, _info):
             nonlocal previous_step_record
 
+            service_stats.update(wrapper.base_env)
             render_uniform_frames(wrapper.base_env.env)
             record = build_step_record(
                 env,
@@ -305,7 +390,6 @@ def _run_policy_episode(
         terminated = False
         truncated = False
         episode_reward = 0.0
-        raw_episode_reward = 0.0
         episode_steps = 0
         reward_records = []  # Rewards for each decision step.
 
@@ -332,17 +416,13 @@ def _run_policy_episode(
                 "start_time": step_start_time,
                 "end_time": step_end_time,
                 "delta_time": step_end_time - step_start_time,
-                "raw_reward": float(info["raw_reward"]),
-                "scaled_reward": float(reward),
+                "reward": float(reward),
             })
 
             if record_video and pending_step_records:
                 # Reward belongs to the complete DQN decision, so place it on
                 # the final underlying step.
-                pending_step_records[-1]["raw_reward"] = float(
-                    info.get("raw_reward", reward)
-                )
-                pending_step_records[-1]["scaled_reward"] = float(reward)
+                pending_step_records[-1]["reward"] = float(reward)
 
                 episode_step_records.extend(pending_step_records)
             end_node = _current_vehicle_node(env)
@@ -353,7 +433,6 @@ def _run_policy_episode(
             if not bool(info.get("dqn_action_was_valid", True)):
                 invalid_action_count += 1
             episode_reward += float(reward)
-            raw_episode_reward += float(info.get("raw_reward", reward))
             episode_steps += 1
             for record in info.get("dqn_boarding_debug_records", []):
                 line = _format_boarding_debug_line(
@@ -369,8 +448,7 @@ def _run_policy_episode(
                     f"  step={episode_steps:03d} "
                     f"action={action_value:02d} "
                     f"valid_action={bool(info.get('dqn_action_was_valid', True))} "
-                    f"scaled_reward={float(reward): .6f} "
-                    f"raw_reward={float(info.get('raw_reward', reward)): .6f} "
+                    f"reward={float(reward): .6f} "
                     f"current_U={info.get('current_utility')} "
                     f"current_U_norm={info.get('current_normalized_utility')} "
                     f"next_U={info.get('next_utility')} "
@@ -382,13 +460,11 @@ def _run_policy_episode(
             write_agent_history(step_log_dir, episode_step_records)
             print(f"Agent histories saved to '{step_log_dir}'")
     finally:
-        if record_video:
-            env.auto_advance_callback = None
+        env.auto_advance_callback = previous_callback
         env.close()
 
     return {
         "reward": episode_reward,
-        "raw_reward": raw_episode_reward,
         "steps": episode_steps,
         "action_counts": action_counts,
         "invalid_action_count": invalid_action_count,
@@ -398,6 +474,12 @@ def _run_policy_episode(
         "unique_nodes_visited": len(visited_nodes),
         "visited_nodes": sorted(visited_nodes, key=str),
         "reward_records": reward_records,
+        "human_service_rows": service_stats.rows(
+            policy_name, episode_index + 1,
+        ) if record_video else [],
+        "human_trip_rows": service_stats.trip_rows(
+            policy_name, episode_index + 1,
+        ) if record_video else [],
     }
 
 
@@ -406,29 +488,25 @@ def evaluate_model(cfg, output_dir, model, env = None):
     Run policy comparison after training.
     """
     video_dir = output_dir / "videos"
-    log_path = output_dir / "evaluation_summary.txt"
     evaluation_episodes_summary_csv_path = output_dir / "evaluation_episodes_summary.csv"
     decision_replay_video_path = video_dir / "dqn_decision_replay_all_episodes.mp4"
 
-    log_lines = []
     episode_summary_rows = []
+    human_service_rows = []
+    human_trip_rows = []
 
     def emit(line=""):
         print(line)
-        log_lines.append(line)
 
     print("\n" + "=" * 70)
     print("Evaluating trained DQN model against baselines")
     print("=" * 70)
     emit("=" * 70)
     emit("Evaluating trained DQN model against baselines")
-    emit(f"Rewards reported below are scaled by REWARD_SCALE={REWARD_SCALE:g}.")
-    emit("Use raw_reward for the original unscaled accessibility-equity reward.")
     emit("=" * 70)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    if cfg.dqn_video_episodes:
-        video_dir.mkdir(parents=True, exist_ok=True)
+    video_dir.mkdir(parents=True, exist_ok=True)
     policy_names = ["dqn", "random", "always_pass", "tsp", "gth"]
     for policy_name in policy_names:
 
@@ -438,7 +516,6 @@ def evaluate_model(cfg, output_dir, model, env = None):
         emit("-" * 70)
 
         episode_rewards = []
-        episode_raw_rewards = []
         policy_step_records = []
         policy_episode_records = []
         action_counts = Counter()
@@ -464,6 +541,9 @@ def evaluate_model(cfg, output_dir, model, env = None):
                 video_fps=cfg.video_fps,
                 env=env
             )
+            if record_video:
+                human_service_rows.extend(result["human_service_rows"])
+                human_trip_rows.extend(result["human_trip_rows"])
             for record in result["reward_records"]:
                 policy_step_records.append({
                     **record,
@@ -473,10 +553,9 @@ def evaluate_model(cfg, output_dir, model, env = None):
 
             policy_episode_records.append({
                 "episode": episode + 1,
-                "scaled_reward": result["reward"],
+                "reward": result["reward"],
             })
             episode_rewards.append(result["reward"])
-            episode_raw_rewards.append(result["raw_reward"])
             action_counts.update(result["action_counts"])
             invalid_action_count += result["invalid_action_count"]
             total_action_count += result["total_action_count"]
@@ -488,8 +567,7 @@ def evaluate_model(cfg, output_dir, model, env = None):
             )
             emit(
                 f"Episode {episode + 1}: "
-                f"scaled_reward={result['reward']:.6f}, "
-                f"raw_reward={result['raw_reward']:.6f}, "
+                f"reward={result['reward']:.6f}, "
                 f"steps={result['steps']}, "
                 f"invalid_actions={result['invalid_action_count']}/"
                 f"{result['total_action_count']} ({invalid_rate:.2%})"
@@ -505,7 +583,6 @@ def evaluate_model(cfg, output_dir, model, env = None):
                     "policy": policy_name,
                     "episode": episode + 1,
                     "reward": result["reward"],
-                    "raw_reward": result["raw_reward"],
                     "steps": result["steps"],
                     "invalid_actions": result["invalid_action_count"],
                     "total_actions": result["total_action_count"],
@@ -520,32 +597,29 @@ def evaluate_model(cfg, output_dir, model, env = None):
         plot_reward_analysis(
             policy_step_records,
             policy_episode_records,
-            output_dir / "reward_analysis" / "evaluation" / policy_name,
+            output_dir / "reward_analysis" / "evaluation",
             title_prefix=f"{policy_name.upper()} Evaluation",
+            filename_prefix=f"{policy_name}_",
         )
 
         mean_reward = sum(episode_rewards) / len(episode_rewards)
-        mean_raw_reward = sum(episode_raw_rewards) / len(episode_raw_rewards)
         invalid_action_rate = (
             invalid_action_count / total_action_count
             if total_action_count
             else 0.0
         )
-        emit(f"Mean evaluation scaled reward: {mean_reward:.6f}")
-        emit(f"Mean evaluation raw reward: {mean_raw_reward:.6f}")
+        emit(f"Mean evaluation reward: {mean_reward:.6f}")
         emit(
             f"Invalid action rate: {invalid_action_count}/"
             f"{total_action_count} ({invalid_action_rate:.2%})"
         )
         emit(f"Most common actions: {action_counts.most_common(10)}")
 
-    log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
     with evaluation_episodes_summary_csv_path.open("w", newline="", encoding="utf-8") as handle:
         fieldnames = [
             "policy",
             "episode",
             "reward",
-            "raw_reward",
             "steps",
             "invalid_actions",
             "total_actions",
@@ -558,8 +632,26 @@ def evaluate_model(cfg, output_dir, model, env = None):
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(episode_summary_rows)
-    print(f"Evaluation summary saved to '{log_path}'")
     print(f"Evaluation episode summary CSV saved to '{evaluation_episodes_summary_csv_path}'")
+    service_path = video_dir / "human_service_summary.csv"
+    with service_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[
+            "policy", "episode", "human", "boarding_count", "riding_time_hours",
+            "completed_trips_with_ride",
+        ])
+        writer.writeheader()
+        writer.writerows(human_service_rows)
+    print(f"Human service summary CSV saved to '{service_path}'")
+    trip_path = video_dir / "human_trip_details.csv"
+    with trip_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[
+            "policy", "episode", "human", "trip_number", "origin_destination",
+            "start_time_hours", "completion_time_hours", "boarding_count",
+            "riding_time_hours", "completed",
+        ])
+        writer.writeheader()
+        writer.writerows(human_trip_rows)
+    print(f"Human trip details CSV saved to '{trip_path}'")
 
 @hydra.main(config_path='../config', config_name='eval')
 def main(cfg: DictConfig):

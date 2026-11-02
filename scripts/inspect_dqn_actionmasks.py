@@ -110,7 +110,7 @@ def main(cfg: DictConfig):
             print(f"selected wrapper action: {action}")
             print(f"action was valid: {info['dqn_action_was_valid']}")
             print(f"underlying vehicle action: {info['dqn_underlying_vehicle_action']}")
-            print(f"raw_reward: {info['raw_reward']:.6f}")
+            print(f"reward: {info['reward']:.6f}")
             print()
 
             if terminated or truncated:

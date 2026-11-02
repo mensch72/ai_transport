@@ -7,6 +7,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from omegaconf import OmegaConf
+from copy import deepcopy
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -14,7 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from accessibility_equity.wrappers.dqn_wrapper import DQNTransportWrapper
 from accessibility_equity.policies import HeuristicRoutingHumanPolicy
-from accessibility_equity.wrappers import REWARD_SCALE, create_dqn_env
+from accessibility_equity.wrappers import create_dqn_env
 from accessibility_equity.visualization import save_scenario_figure
 
 from stable_baselines3.common.monitor import Monitor
@@ -136,7 +137,7 @@ def plot_training_rewards(cfg, monitor_path, output_path):
     ax.plot([], [], color="none", label=_utility_legend_label(cfg.env.reward))
     ax.set_title("DQN Episode Reward Curve")
     ax.set_xlabel("training timesteps")
-    ax.set_ylabel("scaled episode reward")
+    ax.set_ylabel("Episode reward")
     ax.grid(True, color="#e5e7eb", linewidth=0.6)
     ax.legend()
     fig.tight_layout()
@@ -155,7 +156,11 @@ def save_training_scenario_diagnostics(env, output_dir):
         env = env.base_env
     scenario_image_path = output_dir / "scenario.png"
     try:
-        scenario = env.scenario
+        scenario = deepcopy(env.scenario)
+        for human_id, trace in env.human_traces.items():
+            scenario.human_distribution["human_records"][human_id]["home_node"] = (
+                trace["initial_node"]
+            )
         save_scenario_figure(
             scenario,
             scenario_image_path,

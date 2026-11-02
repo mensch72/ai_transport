@@ -60,7 +60,7 @@ def test_dqn_wrapper_routing_mode_skips_non_decision_steps():
     assert info["dqn_underlying_vehicle_action"] == 0
     assert info["dqn_decision_mode"] == "routing"
     assert info["dqn_underlying_steps"] > 1
-    assert reward == info["raw_reward"]
+    assert reward == info["reward"]
     assert "delta_t" in info
     assert "time_integrated_utility" in info
 

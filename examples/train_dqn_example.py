@@ -26,7 +26,6 @@ if str(PROJECT_ROOT) not in sys.path:
 if not OmegaConf.has_resolver("project_root"):
     OmegaConf.register_new_resolver("project_root", lambda: str(PROJECT_ROOT))
 
-from accessibility_equity.wrappers import REWARD_SCALE
 from accessibility_equity.rewards.efficient_equity_reward import EquityReward
 
 try:
@@ -76,8 +75,6 @@ def main(cfg: DictConfig):
     )
     print("DQN output config: " f"save_model={cfg.dqn.save_model}, ")
     print(f"Output directory: {output_dir}")
-    print(f"NOTE: DQN rewards are scaled by REWARD_SCALE={REWARD_SCALE:g}.")
-    print("      Monitor curves and scaled_reward logs are not raw rewards.")
     print("=" * 70)
 
     if train_monitor_path.exists():
