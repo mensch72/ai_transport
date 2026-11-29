@@ -9,6 +9,7 @@ human policy, simulator, and reward logic from ``TransportGymWrapper``.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 
 import gymnasium as gym
@@ -55,6 +56,15 @@ class DQNTransportWrapper(gym.Env):
             kwargs["scenario_seed"] = kwargs.pop("seed")
         kwargs["num_vehicles"] = 1
         self.base_env = TransportGymWrapper(*args, **kwargs)
+        # Reuse the object owning the supplied bound reward method.
+        reward_model = getattr(self.base_env.reward_function, "__self__", None)
+        self.reward_model = (
+            reward_model
+            if callable(getattr(reward_model, "service_reward", None))
+            and callable(getattr(reward_model, "potential_reward", None))
+            and hasattr(reward_model, "gamma")
+            else None
+        )
         self.num_humans = self.base_env.num_humans
         self.num_vehicles = 1
         self.vehicle_agent = self.base_env.vehicle_agents[0]
@@ -76,7 +86,8 @@ class DQNTransportWrapper(gym.Env):
                 + self.num_humans * len(self.node_order)
                 + 2 * len(self.node_order)
                 + 1
-                + self.num_humans,
+                + self.num_humans  # Aboard indicators.
+                + self.num_humans,  # Active travel demand indicators.
             ),
             dtype=np.float32,
         )
@@ -402,6 +413,14 @@ class DQNTransportWrapper(gym.Env):
             dtype=np.float32,
         )
 
+        human_traveling = np.asarray(
+            [
+                1.0 if env.human_trip_states.get(human) == "traveling" else 0.0
+                for human in self.base_env.human_agents[: self.num_humans]
+            ],
+            dtype=np.float32,
+        )
+
         flat_obs = np.concatenate(
             [
                 step_type,
@@ -413,6 +432,7 @@ class DQNTransportWrapper(gym.Env):
                 control_state,
                 action_space,
                 human_aboard,
+                human_traveling,
             ],
             dtype=np.float32,
         )
@@ -438,12 +458,36 @@ class DQNTransportWrapper(gym.Env):
                 break
         return self._format_observation(obs), self._add_action_mask_info(info)
 
-    def _decision_step_reward(self, obs: Dict[str, Any], decision_time: float) -> float:
+    def _advance_with_service_reward(self, vehicle_action, decision_time):
+        """Advance one internal phase and discount service to the decision start."""
+        segment_start = float(self.base_env.env.real_time)
+        segment_obs = (
+            deepcopy(self.base_env.env._generate_observations())
+            if self.reward_model is not None else None
+        )
+        result = self.base_env.step(vehicle_action, compute_reward=False)
+        segment_end = float(self.base_env.env.real_time)
+        segment_reward = 0.0
+        if self.reward_model is not None and segment_end > segment_start:
+            segment_reward = self.reward_model.service_reward(
+                segment_obs, segment_start, segment_end
+            )
+            segment_reward *= self.reward_model.gamma ** (segment_start - decision_time)
+        return result, float(segment_reward)
+
+    def _decision_step_reward(
+        self, obs: Dict[str, Any], decision_time: float, service_total: float
+    ) -> float:
         """
         Compute reward between decision steps.
         """
         next_time = float(self.base_env.env.real_time)
         next_obs = self.base_env.env._generate_observations()
+        if self.reward_model is not None:
+            return float(service_total + self.reward_model.potential_reward(
+                obs, next_obs, decision_time, next_time
+            ))
+        # Preserve the existing interface for custom unsplit reward functions.
         vehicle_rewards = self.base_env.reward_function(
             obs, next_obs, {}, decision_time, next_time
         )
@@ -455,8 +499,9 @@ class DQNTransportWrapper(gym.Env):
         )
 
     def step(self, action: int):
-        decision_obs = self.base_env.env._generate_observations()
+        decision_obs = deepcopy(self.base_env.env._generate_observations())
         decision_time = float(self.base_env.env.real_time)
+        service_total = 0.0
 
         if self.use_action_masking:
             action = int(action)
@@ -468,10 +513,12 @@ class DQNTransportWrapper(gym.Env):
                 int(action)
             )
             boarding_debug_records = []
-            obs, _reward, terminated, truncated, info = self.base_env.step(
+            result, segment_reward = self._advance_with_service_reward(
                 np.asarray([underlying_action], dtype=np.int64),
-                compute_reward=False,
+                decision_time,
             )
+            obs, _reward, terminated, truncated, info = result
+            service_total += segment_reward
             if self.base_env.last_boarding_debug_records:
                 boarding_debug_records.extend(self.base_env.last_boarding_debug_records)
             self._render_auto_advance_frame()
@@ -482,12 +529,14 @@ class DQNTransportWrapper(gym.Env):
                 and not self._at_dqn_decision_point()
                 and guard < 1000
             ):
-                obs, _reward, terminated, truncated, info = self.base_env.step(
+                result, segment_reward = self._advance_with_service_reward(
                     np.asarray(
                         [self._auto_vehicle_action_between_decisions()], dtype=np.int64
                     ),
-                    compute_reward=False,
+                    decision_time,
                 )
+                obs, _reward, terminated, truncated, info = result
+                service_total += segment_reward
                 if self.base_env.last_boarding_debug_records:
                     for record in self.base_env.last_boarding_debug_records:
                         enriched_record = dict(record)
@@ -499,7 +548,7 @@ class DQNTransportWrapper(gym.Env):
             if guard >= 1000:
                 truncated = True
 
-            reward = self._decision_step_reward(decision_obs, decision_time)
+            reward = self._decision_step_reward(decision_obs, decision_time, service_total)
             info = self._add_action_mask_info(info)
             info["reward"] = float(reward)
             info["dqn_decision_mode"] = self.decision_mode
@@ -550,9 +599,11 @@ class DQNTransportWrapper(gym.Env):
                 ],
                 dtype=np.int64,
             )
-            obs, _reward, terminated, truncated, info = self.base_env.step(
-                vehicle_action, compute_reward=False
+            result, segment_reward = self._advance_with_service_reward(
+                vehicle_action, decision_time
             )
+            obs, _reward, terminated, truncated, info = result
+            service_total += segment_reward
             if self.base_env.last_boarding_debug_records:
                 for record in self.base_env.last_boarding_debug_records:
                     enriched_record = dict(record)
@@ -577,7 +628,7 @@ class DQNTransportWrapper(gym.Env):
         if guard >= 1000:
             truncated = True
 
-        reward = self._decision_step_reward(decision_obs, decision_time)
+        reward = self._decision_step_reward(decision_obs, decision_time, service_total)
         info = dict(info)
         info["reward"] = reward
         info["dqn_target_destination"] = target_destination

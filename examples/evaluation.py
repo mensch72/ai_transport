@@ -43,7 +43,12 @@ class HumanServiceStats:
         self.active_trips = {
             human: self._new_trip(env, human, 1, self.time)
             for human in self.totals
+            if self._is_traveling(env, human)
         }
+
+    @staticmethod
+    def _is_traveling(env, human):
+        return getattr(env.env, "human_trip_states", {}).get(human, "traveling") == "traveling"
 
     @staticmethod
     def _new_trip(env, human, number, start_time):
@@ -62,29 +67,34 @@ class HumanServiceStats:
         now = float(env.env.real_time)
         elapsed = max(0.0, now - self.time)
         for human, totals in self.totals.items():
-            trip = self.active_trips[human]
+            trip = self.active_trips.get(human)
+            if trip is None and self._is_traveling(env, human):
+                trip = self._new_trip(env, human, env.human_trip_indices[human] + 1, now)
+                self.active_trips[human] = trip
             old_vehicle = self.aboard.get(human)
             vehicle = env.env.human_aboard.get(human)
-            if vehicle is not None and vehicle != old_vehicle:
+            if trip is not None and vehicle is not None and vehicle != old_vehicle:
                 totals["boarding_count"] += 1
                 trip["boarding_count"] += 1
             # The previous state describes who was riding over this interval.
-            if old_vehicle is not None and elapsed > 0:
+            if trip is not None and old_vehicle is not None and elapsed > 0:
                 totals["riding_time_hours"] += elapsed
                 trip["riding_time_hours"] += elapsed
                 self.trip_had_ride[human] = True
             index = env.human_trip_indices.get(human)
-            if index != self.indices.get(human):
-                # Fixed-loop goals advance only after arrival and unboarding.
+            if trip is not None and index != self.indices.get(human):
+                # Goals advance only after arrival and unboarding.
                 if self.trip_had_ride[human]:
                     totals["completed_trips_with_ride"] += 1
                 self.trip_had_ride[human] = False
                 trip["completion_time_hours"] = now
                 trip["completed"] = True
                 self.completed_trips.append(dict(trip))
-                self.active_trips[human] = self._new_trip(
-                    env, human, trip["trip_number"] + 1, now
-                )
+                self.active_trips.pop(human)
+                if self._is_traveling(env, human):
+                    self.active_trips[human] = self._new_trip(
+                        env, human, trip["trip_number"] + 1, now
+                    )
             self.indices[human] = index
             self.aboard[human] = vehicle
         self.time = now
@@ -326,7 +336,9 @@ def _run_policy_episode(
         cfg.env.reward.eta,
         cfg.dqn.gamma,
         cfg.env.mobility.human_walking_speed_kmh,
-        cfg.env.mobility.vehicle_speed_kmh)
+        cfg.env.mobility.vehicle_speed_kmh,
+        potential_scale=cfg.env.reward.get('potential_scale', 0.1),
+    )
     if env is None:
         env = make_env(
             cfg,

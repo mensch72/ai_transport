@@ -21,6 +21,7 @@ class EquityReward:
         reward_potential: bool = True,
         distance_scale: float = 1,
         epsilon: float = 1e-6,
+        potential_scale: float = 0.1,
     ):
         """
         Reward class that computes rewards based on the state utility U defined as:
@@ -55,6 +56,8 @@ class EquityReward:
             help to keep the absolute rewards from being either too large or small.
         epsilon:
             Minimum value of X_i to avoid division by zero errors.
+        potential_scale:
+            Scaling coefficient for the potential function.
 
         Example usage:
             equity_reward = EquityReward(...)
@@ -73,6 +76,7 @@ class EquityReward:
         self.vehicle_advantage = vehicle_advantage
         self.reward_potential = reward_potential
         self.distance_scale = distance_scale
+        self.potential_scale = potential_scale
 
     def _compute_dist_and_pred_matrix(self, graph: nx.DiGraph):
         """
@@ -317,11 +321,46 @@ class EquityReward:
         utility = -(utility**self.eta)
         return utility
 
+    def _compute_position_distance(self, source_pos, target_pos) -> float:
+        source_node = source_pos
+        target_node = target_pos
+        source_distance = 0.0
+        target_distance = 0.0
+
+        if isinstance(source_pos, tuple):
+            (u, v), coord = source_pos
+            source_node = v
+            source_distance = max(self.graph[u][v]["length"] - coord, 0.0)
+
+        if isinstance(target_pos, tuple):
+            (u, v), coord = target_pos
+            target_node = u
+            target_distance = coord
+
+        distance = (
+                source_distance * self.distance_scale
+                + self.dist_matrix[source_node, target_node]
+                + target_distance * self.distance_scale
+        )
+
+        # Both positions are on the same directed edge.
+        if isinstance(source_pos, tuple) and isinstance(target_pos, tuple):
+            source_edge, source_coord = source_pos
+            target_edge, target_coord = target_pos
+
+            if source_edge == target_edge and target_coord >= source_coord:
+                distance = min(
+                    distance,
+                    (target_coord - source_coord) * self.distance_scale,
+                )
+
+        return float(distance)
+
     def potential(self, human_positions: List, vehicle_positions: List) -> float:
-        human_nodes = [self._position_to_node(pos) for pos in human_positions]
-        vehicle_nodes = [self._position_to_node(pos) for pos in vehicle_positions]
-        min_distances = np.min(self.dist_matrix[vehicle_nodes][:, human_nodes], axis=1)
-        return -np.mean(min_distances) * 0.1
+        if not human_positions:
+            return 0.0
+        min_distances = [min(self._compute_position_distance(v_pos, h_pos) for h_pos in human_positions) for v_pos in vehicle_positions]
+        return -np.mean(min_distances) * self.potential_scale
 
     def initialize(self, env: TransportGymWrapper):
         """
@@ -363,6 +402,48 @@ class EquityReward:
                 ** self.eta
             )
 
+    def service_reward(
+        self,
+        obs_dict: Dict,
+        current_reward_time: float,
+        next_reward_time: float,
+    ) -> float:
+        """Return total service reward, discounted from this interval's start."""
+        vehicle_values = self._compute_vehicle_values(obs_dict)
+        total_reward = self._compute_utility(obs_dict, vehicle_values)
+        if self.vehicle_advantage:
+            total_reward -= self._compute_utility(obs_dict, {})
+        if self.decuct_average_utility and not self.vehicle_advantage:
+            total_reward -= float(self.avg_utility)
+
+        delta_t = max(
+            0.0,
+            float(next_reward_time) - float(current_reward_time),
+        )
+        return total_reward * (1 - self.gamma**delta_t) / -np.log(self.gamma)
+
+    def potential_reward(
+        self,
+        obs_dict: Dict,
+        next_obs_dict: Dict,
+        current_reward_time: float,
+        next_reward_time: float,
+    ) -> float:
+        """Return total endpoint shaping reward, or zero when disabled."""
+        if not self.reward_potential:
+            return 0.0
+        delta_t = max(
+            0.0,
+            float(next_reward_time) - float(current_reward_time),
+        )
+        human_positions = [obs_dict[h]["my_position"] for h in self.human_agents if obs_dict[h]["human_aboard"][h] is None]
+        vehicle_positions = [obs_dict[v]["my_position"] for v in self.vehicle_agents]
+        next_human_positions = [next_obs_dict[h]["my_position"] for h in self.human_agents if next_obs_dict[h]["human_aboard"][h] is None]
+        next_vehicle_positions = [next_obs_dict[v]["my_position"] for v in self.vehicle_agents]
+        current_potential = self.potential(human_positions, vehicle_positions)
+        next_potential = self.potential(next_human_positions, next_vehicle_positions)
+        return -current_potential + (self.gamma**delta_t) * next_potential
+
     def reward(
         self,
         obs_dict: Dict,
@@ -395,39 +476,12 @@ class EquityReward:
         """
         _ = actions_dict
 
-        vehicle_values = self._compute_vehicle_values(obs_dict)
-
-        total_reward = self._compute_utility(obs_dict, vehicle_values)
-        if self.vehicle_advantage:
-            total_reward -= self._compute_utility(obs_dict, {})
-        if self.decuct_average_utility and not self.vehicle_advantage:
-            total_reward -= float(self.avg_utility)
-
-        delta_t = max(
-            0.0,
-            float(next_reward_time) - float(current_reward_time),
+        total_reward = self.service_reward(
+            obs_dict, current_reward_time, next_reward_time
         )
-        total_reward = total_reward * (1 - self.gamma**delta_t) / -np.log(self.gamma)
-        if self.reward_potential:
-            human_positions = [obs_dict[h]["my_position"] for h in self.human_agents]
-            vehicle_positions = [
-                obs_dict[v]["my_position"] for v in self.vehicle_agents
-            ]
-            next_human_positions = [
-                next_obs_dict[h]["my_position"] for h in self.human_agents
-            ]
-            next_vehicle_positions = [
-                next_obs_dict[v]["my_position"] for v in self.vehicle_agents
-            ]
-            current_potential = self.potential(human_positions, vehicle_positions)
-            next_potential = self.potential(
-                next_human_positions, next_vehicle_positions
-            )
-            total_reward = (
-                float(total_reward)
-                - current_potential
-                + (self.gamma**delta_t) * next_potential
-            )
+        total_reward += self.potential_reward(
+            obs_dict, next_obs_dict, current_reward_time, next_reward_time
+        )
 
         reward_per_vehicle = total_reward / float(len(self.vehicle_agents))
         return {agent: reward_per_vehicle for agent in self.vehicle_agents}

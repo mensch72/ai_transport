@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 def env(render_mode=None, num_humans=10, num_vehicles=1, network=None,
         human_speeds=None, vehicle_speeds=None, vehicle_capacities=None, vehicle_fuel_uses=None,
-        observation_scenario='full'):
+        observation_scenario='full', travel_demand=None, episode_end_time=None):
     """
     The env function often wraps the environment in wrappers by default.
     You can find full documentation for these methods
@@ -34,7 +34,9 @@ def env(render_mode=None, num_humans=10, num_vehicles=1, network=None,
         vehicle_speeds=vehicle_speeds,
         vehicle_capacities=vehicle_capacities,
         vehicle_fuel_uses=vehicle_fuel_uses,
-        observation_scenario=observation_scenario
+        observation_scenario=observation_scenario,
+        travel_demand=travel_demand,
+        episode_end_time=episode_end_time,
     )
     # This wrapper is only for environments which print results to the terminal
     if render_mode == "ansi":
@@ -49,7 +51,7 @@ def env(render_mode=None, num_humans=10, num_vehicles=1, network=None,
 
 def raw_env(render_mode=None, num_humans=10, num_vehicles=1, network=None,
             human_speeds=None, vehicle_speeds=None, vehicle_capacities=None, vehicle_fuel_uses=None,
-            observation_scenario='full'):
+            observation_scenario='full', travel_demand=None, episode_end_time=None):
     """
     To support the AEC API, the raw_env() function just uses the from_parallel
     function to convert from a ParallelEnv to an AEC env
@@ -63,7 +65,9 @@ def raw_env(render_mode=None, num_humans=10, num_vehicles=1, network=None,
         vehicle_speeds=vehicle_speeds,
         vehicle_capacities=vehicle_capacities,
         vehicle_fuel_uses=vehicle_fuel_uses,
-        observation_scenario=observation_scenario
+        observation_scenario=observation_scenario,
+        travel_demand=travel_demand,
+        episode_end_time=episode_end_time,
     )
     env = parallel_to_aec(env)
     return env
@@ -85,7 +89,9 @@ class parallel_env(ParallelEnv):
         vehicle_speeds=None,
         vehicle_capacities=None,
         vehicle_fuel_uses=None,
-        observation_scenario='full'
+        observation_scenario='full',
+        travel_demand=None,
+        episode_end_time=None,
 
 
     ):
@@ -113,6 +119,13 @@ class parallel_env(ParallelEnv):
             vehicle_capacities: List of capacities for each vehicle, or None to use default (4 for all)
             vehicle_fuel_uses: List of fuel uses for each vehicle, or None to use default (1.0 for all)
         """
+        from copy import deepcopy
+        self.travel_demand = deepcopy(dict(travel_demand or {}))
+        self.human_traces = self.travel_demand.get("traces", {})
+        self.travel_demand_mode = self.travel_demand.get("mode", "fixed_loop")
+        self.episode_end_time = episode_end_time
+        self.human_trip_indices = {}
+        self.human_trip_states = {}
         self.num_humans = num_humans
         self.num_vehicles = num_vehicles
         
@@ -1312,6 +1325,74 @@ class parallel_env(ParallelEnv):
             self.fig = None
             self.ax = None
 
+    def _reset_human_travel(self):
+        """Own and validate travel demand independently of any learning wrapper."""
+        if self.travel_demand_mode not in ("fixed_loop", "scheduled"):
+            raise ValueError("travel_demand.mode must be fixed_loop or scheduled")
+        if self.episode_end_time is not None and (
+            not np.isfinite(self.episode_end_time) or self.episode_end_time <= 0
+        ):
+            raise ValueError("episode_end_time must be finite and positive")
+        if self.human_traces and set(self.human_traces) != set(self.human_agents):
+            raise ValueError("Travel traces must cover exactly the configured humans")
+        self.human_trip_indices = {}
+        self.human_trip_states = {}
+        for human, trace in self.human_traces.items():
+            destinations = trace["destinations"]
+            if not destinations or any(node not in self.network for node in destinations):
+                raise ValueError(f"Invalid destinations for {human}")
+            if trace["initial_node"] not in self.network:
+                raise ValueError(f"Invalid initial_node for {human}")
+            if self.travel_demand_mode == "scheduled":
+                times = trace.get("planned_departure_times", [])
+                if (len(times) != len(destinations)
+                    or any(not np.isfinite(t) or t < 0 for t in times)
+                    or any(a > b for a, b in zip(times, times[1:]))):
+                    raise ValueError(f"Invalid planned_departure_times for {human}")
+            self.agent_positions[human] = trace["initial_node"]
+            self.human_aboard[human] = None
+            self.human_trip_indices[human] = 0
+            self.human_trip_states[human] = "staying"
+            self.human_destinations[human] = None
+        self._update_human_travel()
+
+    def _update_human_travel(self):
+        """Finish trips after arrival/unboarding, then activate eligible demand."""
+        for human, trace in self.human_traces.items():
+            index = self.human_trip_indices[human]
+            destinations = trace["destinations"]
+            if self.human_trip_states[human] == "traveling":
+                if (self.agent_positions[human] != self.human_destinations[human]
+                    or self.human_aboard[human] is not None):
+                    continue
+                index += 1
+                if self.travel_demand_mode == "fixed_loop":
+                    index %= len(destinations)
+                self.human_trip_indices[human] = index
+                self.human_trip_states[human] = "staying"
+                self.human_destinations[human] = None
+            if self.episode_end_time is not None and self.real_time >= self.episode_end_time:
+                continue
+            if index >= len(destinations):
+                continue
+            if (self.travel_demand_mode == "scheduled"
+                and self.real_time < trace["planned_departure_times"][index]):
+                continue
+            self.human_trip_states[human] = "traveling"
+            self.human_destinations[human] = destinations[index]
+
+    def _next_planned_departure_time(self):
+        times = []
+        if self.travel_demand_mode == "scheduled":
+            for human, trace in self.human_traces.items():
+                index = self.human_trip_indices[human]
+                if (self.human_trip_states[human] == "staying"
+                    and index < len(trace["destinations"])):
+                    time = trace["planned_departure_times"][index]
+                    if time > self.real_time:
+                        times.append(time)
+        return min(times) if times else None
+
     def reset(self, seed=None, options=None):
         """
         Reset needs to initialize the `agents` attribute and must set up the
@@ -1369,6 +1450,7 @@ class parallel_env(ParallelEnv):
             for agent, destination in initial_state.get("human_destinations", {}).items()
             if agent in self.human_agents
         })
+        self._reset_human_travel()
         # clear termination participants for new episode (will be frozen lazily later)
         self.termination_participants = None
 
@@ -1412,6 +1494,8 @@ class parallel_env(ParallelEnv):
             'vehicle_destinations': dict(self.vehicle_destinations),
             'human_aboard': dict(self.human_aboard),
             'human_destinations': dict(self.human_destinations),
+            'human_trip_states': dict(self.human_trip_states),
+            'human_trip_indices': dict(self.human_trip_indices),
             'agent_attributes': dict(self.agent_attributes),
             'network_nodes': self._cached_network_nodes,
             'network_edges': self._cached_network_edges,
@@ -1470,6 +1554,7 @@ class parallel_env(ParallelEnv):
             elif other_agent in self.human_agents:
                 agent_info['aboard'] = self.human_aboard[other_agent]
                 agent_info['destination'] = self.human_destinations.get(other_agent)
+                agent_info['trip_state'] = self.human_trip_states.get(other_agent)
             obs['agents_here'][other_agent] = agent_info
         
         return obs
@@ -1752,6 +1837,12 @@ class parallel_env(ParallelEnv):
             self.agents = []
             return {}, {}, {}, {}, {}
 
+        # Enforce resting behavior even when callers bypass the gym wrapper.
+        actions = dict(actions)
+        for human, state in self.human_trip_states.items():
+            if state == "staying":
+                actions[human] = 0
+
         # Process actions based on current step_type
         if self.step_type == 'routing':
             self._process_routing_actions(actions)
@@ -1762,6 +1853,8 @@ class parallel_env(ParallelEnv):
         elif self.step_type == 'departing':
             self._process_departing_actions(actions)
 
+
+        self._update_human_travel()
 
         # Automatically cycle to next step type AFTER processing current step
         step_cycle = ['routing', 'unboarding', 'boarding', 'departing']
@@ -1779,7 +1872,7 @@ class parallel_env(ParallelEnv):
         participation = self._termination_participation()
 
         terminations = {agent: False for agent in step_agents}
-        truncations = {agent: False for agent in step_agents}
+        truncations = {agent: self.episode_end_time is not None and self.real_time >= self.episode_end_time for agent in step_agents}
         infos = {
             agent: {
                 "termination_participant": participation.get(agent, False),
@@ -1898,7 +1991,8 @@ class parallel_env(ParallelEnv):
     def _process_departing_actions(self, actions):
         """
         Process departing step: vehicles and humans (not aboard) at nodes can depart/walk into edges.
-        All agents on edges move. Real time advances by minimum remaining duration on edges.
+        Independent movers advance to the next arrival, departure, or time limit.
+        Passengers follow their vehicles and do not set separate arrival times.
         """
         # Process departing actions for agents at nodes
         for agent, action in actions.items():
@@ -1931,6 +2025,8 @@ class parallel_env(ParallelEnv):
         remaining_durations = []
         
         for agent in self.agents:
+            if self.human_aboard.get(agent) is not None:
+                continue
             pos = self.agent_positions.get(agent)
             if pos is not None and isinstance(pos, tuple):
                 edge, coord = pos
@@ -1954,7 +2050,13 @@ class parallel_env(ParallelEnv):
                         duration = remaining_distance / speed
                         remaining_durations.append(duration)
         
-        # If there are agents on edges, advance time and move them
+        next_departure = self._next_planned_departure_time()
+        if next_departure is not None:
+            remaining_durations.append(next_departure - self.real_time)
+        if self.episode_end_time is not None and self.real_time < self.episode_end_time:
+            remaining_durations.append(self.episode_end_time - self.real_time)
+
+        # Advance to the earliest arrival, planned departure, or episode end.
         if remaining_durations:
             delta_t = min(remaining_durations)
             
@@ -1978,6 +2080,8 @@ class parallel_env(ParallelEnv):
             
             # Move all agents on edges
             for agent in self.agents:
+                if self.human_aboard.get(agent) is not None:
+                    continue
                 pos = self.agent_positions.get(agent)
                 
                 if pos is not None and isinstance(pos, tuple):

@@ -11,38 +11,48 @@ human:
   p_wait: 0.5
 
   travel_demand:
-    mode: fixed_loop
+    mode: fixed_loop #fixed_loop,scheduled
     traces:
       human_0:
         initial_node: 3
         destinations: [0, 1, 2, 3]
+        planned_departure_times: [7.0, 15.0, 17.0, 19.0]
       human_1:
         initial_node: 3
         destinations: [0, 1, 2, 3]
+        planned_departure_times: [7.0, 15.0, 17.0, 19.0]
       human_2:
         initial_node: 3
         destinations: [0, 1, 2, 3]
+        planned_departure_times: [7.0, 15.0, 17.0, 19.0]
       human_3:
         initial_node: 3
         destinations: [4, 2, 3]
+        planned_departure_times: [8.0, 16.0, 18.0]
       human_4:
         initial_node: 3
         destinations: [4, 2, 3]
+        planned_departure_times: [7.0, 16.5, 19.0]
       human_5:
         initial_node: 1
         destinations: [0, 2, 1]
+        planned_departure_times: [8.0, 17.0, 18.5]
       human_6:
         initial_node: 1
         destinations: [0, 2, 1]
+        planned_departure_times: [7.5, 17.0, 18.5]
       human_7:
         initial_node: 0
         destinations: [4, 0]
+        planned_departure_times: [7.0, 17.0]
       human_8:
         initial_node: 0
         destinations: [1, 0]
+        planned_departure_times: [8.0, 17.5]
       human_9:
         initial_node: 0
         destinations: [1, 0]
+        planned_departure_times: [8.0,17.5]
 
 
 mobility:
@@ -95,4 +105,5 @@ reward:
   normalized_reward_scale: 100
   deduct_average_utility: True
   reward_potential: True
+  potential_scale: 1
   vehicle_advantage: True

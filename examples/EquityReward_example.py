@@ -28,6 +28,7 @@ def main(cfg: DictConfig):
         cfg.env.mobility.vehicle_speed_kmh,
         deduct_average_utility=cfg.env.reward.deduct_average_utility,
         reward_potential=cfg.env.reward.reward_potential,
+        potential_scale=cfg.env.reward.get('potential_scale', 0.1),
         vehicle_advantage=cfg.env.reward.vehicle_advantage,
     )
 

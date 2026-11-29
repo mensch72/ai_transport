@@ -224,6 +224,7 @@ def main(cfg: DictConfig):
         cfg.dqn.gamma,
         cfg.env.mobility.human_walking_speed_kmh,
         cfg.env.mobility.vehicle_speed_kmh,
+        potential_scale=cfg.env.reward.get('potential_scale', 0.1),
     )
 
     scenario = build_ring_scenario(cfg.env.scenario.num_nodes)
